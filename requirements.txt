@@ -1,0 +1,7 @@
+numpy
+pandas
+pdfplumber
+reportlab
+scikit-learn
+joblib
+streamlit
