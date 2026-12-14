@@ -65,6 +65,6 @@ streamlit run app.py
 ```
 ## Dashboard Preview
 
-![Dashboard Overview](dashboard-1.png)
+![Dashboard Overview](dashboard%20-1.png)
 
 ![Risk Triage Table](dashboard-2.png)
