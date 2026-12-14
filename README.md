@@ -63,3 +63,8 @@ python pipeline.py sample_sppu_ledger.pdf
 ```bash
 streamlit run app.py
 ```
+## Dashboard Preview
+
+![Dashboard Overview](dashboard-1.png)
+
+![Risk Triage Table](dashboard-2.png)
