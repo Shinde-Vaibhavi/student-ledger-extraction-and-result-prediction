@@ -4,14 +4,17 @@ Problem statement: SPPU Second Year Engineering (Semesters 3 and 4) results arri
 all departments. Faculty must locate their own department's students by hand, which is slow and error prone, and
 nobody is warned early about students likely to carry a backlog in Semester 4.
 This dashboard extracts and validates the ledger, segregates it by department and flags Semester 4 backlog risk.
+Click a student in the table to open their individual ledger (subject-wise marks + the original PDF page).
 
 Run: streamlit run app.py
 """
 import hashlib
+import io
 import tempfile
 from pathlib import Path
 
 import pandas as pd
+import pdfplumber
 import streamlit as st
 
 from pipeline import DEPT_LABEL, run_pipeline
@@ -23,6 +26,9 @@ PROBLEM = ("Problem statement: SPPU Second Year (Semesters 3 and 4) results come
 SHOW = ["PRN", "Seat_No", "Name", "Department", "Sem3_SGPA", "Sem3_Backlogs", "Sem4_SGPA", "Sem4_Backlogs", "Result",
         "Risk_Status", "Risk_Probability"]
 HELPER_COLS = ["Order"]          # internal sort key, left out of the CSV download
+RIGHT_COLS = ["TOT", "CRD", "ERN", "GRD", "GP", "CP"]
+RIGHT_NAMES = {"ERN": "ERN CRD", "GP": "GRD PNT", "CP": "CRD PNT"}
+SGPA_COLS = ["Sem3_SGPA", "Sem4_SGPA"]
 
 st.set_page_config(page_title="SPPU Ledger Extraction and Risk Prediction", layout="wide")
 st.title("Student Ledger Extraction & Result Prediction System")
@@ -35,24 +41,24 @@ if upload is not None and st.button("Extract, validate and predict", type="prima
     pdf_path.write_bytes(data)
     bar = st.progress(0.0, text="Reading pages")
     try:
-        scored, issues, metrics = run_pipeline(str(pdf_path), "output",
-                                               lambda i, n: bar.progress(i / n, text=f"Reading page {i} of {n}"))
+        scored, issues, metrics, subjects = run_pipeline(
+            str(pdf_path), "output", lambda i, n: bar.progress(i / n, text=f"Reading page {i} of {n}"))
     except Exception as exc:
         bar.empty()
         st.error(f"Could not process this PDF: {exc}")
         st.stop()
     bar.empty()
-    st.session_state["result"] = {"file": upload.name, "id": hashlib.md5(data).hexdigest()[:8],
-                                  "scored": scored, "issues": issues, "metrics": metrics}
+    st.session_state["result"] = {"file": upload.name, "id": hashlib.md5(data).hexdigest()[:8], "pdf": data,
+                                  "scored": scored, "issues": issues, "metrics": metrics, "subjects": subjects}
 
 res = st.session_state.get("result")
 if res is None:
     st.stop()
 
-scored, issues, metrics = res["scored"], res["issues"], res["metrics"]
+scored, issues, metrics, subjects = res["scored"], res["issues"], res["metrics"], res["subjects"]
 labels = [DEPT_LABEL.get(c, c) for c in sorted(scored["Dept_Code"].unique())]
 choice = st.selectbox("Department", ["All Departments"] + labels)
-view = scored if choice == "All Departments" else scored[scored["Department"] == choice]
+view = (scored if choice == "All Departments" else scored[scored["Department"] == choice]).reset_index(drop=True)
 view_issues = issues[issues["PRN"].isin(view["PRN"])]
 
 st.caption(f"Showing results for {res['file']} ({res['id']})")
@@ -68,29 +74,108 @@ def tint(row):
     return [style] * len(row)
 
 
-SGPA_COLS = ["Sem3_SGPA", "Sem4_SGPA"]
-
-
 def red_if_missing(col):
     # Missing SGPA (backlog in that semester) is shown as --- in bold red so it stands out
     return ["color:#c00000;font-weight:bold" if v == "---" else "" for v in col]
 
 
+def sgpa_text(v):
+    v = pd.to_numeric(v, errors="coerce")
+    return "---" if pd.isna(v) else f"{v:.2f}"
+
+
 shown = view[SHOW].copy()
 for col in SGPA_COLS:
     # Turn SGPA into text ourselves, so an empty SGPA becomes "---" and Streamlit does not show a faded "None"
-    vals = pd.to_numeric(shown[col], errors="coerce")
-    shown[col] = vals.map(lambda v: "---" if pd.isna(v) else f"{v:.2f}")
+    shown[col] = shown[col].map(sgpa_text)
 styled = (shown.style.apply(tint, axis=1)
           .apply(red_if_missing, subset=SGPA_COLS)
           .format({"Sem3_Backlogs": "{:.0f}", "Sem4_Backlogs": "{:.0f}", "Risk_Probability": "{:.2f}"}, na_rep="---"))
-st.dataframe(styled, hide_index=True)
+
+st.caption("Click a row to open that student's ledger below.")
+try:
+    event = st.dataframe(styled, hide_index=True, on_select="rerun", selection_mode="single-row",
+                         key=f"table_{choice}")      # key per department, so the selection resets on switch
+except TypeError:                                    # Streamlit older than 1.35 has no row selection
+    st.dataframe(styled, hide_index=True)
+    event = None
 st.caption("SGPA shows --- when the student carries a backlog in that semester, as printed in the ledger.")
 
 st.download_button(f"Download {choice} records (CSV)",
                    view.drop(columns=HELPER_COLS, errors="ignore").to_csv(index=False).encode("utf-8"),
                    file_name=f"{choice.lower().replace(' ', '_')}_records.csv", mime="text/csv")
 
+
+# ---------------------------------------------------------------- individual student ledger
+@st.cache_data(show_spinner=False)
+def page_png(pdf_bytes, page_no, resolution=110):
+    """Render one page of the uploaded ledger PDF as a PNG image."""
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        img = pdf.pages[page_no - 1].to_image(resolution=resolution).original
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def ledger_table(rows):
+    """Subject-wise marks for one semester, in ledger column order; mark columns this student never uses are hidden."""
+    mark_cols = [c for c in rows.columns if c not in ("PRN", "Sem", "Code", "Dept_Code", *RIGHT_COLS)]
+    t = rows[["Code", *mark_cols, *RIGHT_COLS]].rename(columns={"Code": "Course Code", **RIGHT_NAMES})
+    return t
+
+
+def fail_red(row):
+    return ["background-color:#f8d7da;color:#58151c" if row["GRD"] == "F" else ""] * len(row)
+
+
+picked = event.selection.rows if event and event.selection else []
+if event is None:                                    # fallback for old Streamlit: pick from a list instead
+    opts = ["-"] + [f"{r.Seat_No} | {r.Name}" for r in view.itertuples()]
+    pos = opts.index(st.selectbox("Open a student's ledger", opts)) - 1
+    picked = [pos] if pos >= 0 else []
+if picked:
+    stu = view.iloc[picked[0]]
+    mine = subjects[subjects["PRN"] == stu["PRN"]]
+    used = [c for c in mine.columns if c not in ("PRN", "Sem", "Code", "Dept_Code") and mine[c].notna().any()]
+    mine = mine[["PRN", "Sem", "Code", "Dept_Code", *used]]
+
+    st.divider()
+    st.subheader(f"Student ledger: {stu['Name']}")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.markdown(f"**PRN**  \n{stu['PRN']}")
+    m2.markdown(f"**Seat No.**  \n{stu['Seat_No']}")
+    m3.markdown(f"**Mother's Name**  \n{stu['Mother_Name'] or '-'}")
+    m4.markdown(f"**Department**  \n{stu['Department']} (from course codes)")
+
+    tab_marks, tab_pdf = st.tabs(["Subject-wise marks", "Original ledger page"])
+    with tab_marks:
+        for sem in (3, 4):
+            rows = mine[mine["Sem"] == sem]
+            if rows.empty:
+                continue
+            st.markdown(f"**Semester {sem}**")
+            table = ledger_table(rows)
+            fmt = {c: "{:.0f}" for c in table.columns if c not in ("Course Code", "GRD")}
+            st.dataframe(table.style.apply(fail_red, axis=1).format(fmt, na_rep="---"), hide_index=True)
+            earned, total = stu[f"Sem{sem}_Earned"], stu[f"Sem{sem}_Attempted"]
+            st.caption(f"SGPA: {sgpa_text(stu[f'Sem{sem}_SGPA'])}  |  Credits Earned/Total: {earned:.0f}/{total:.0f}  "
+                       f"|  Total Credit Points: {rows['CP'].fillna(0).sum():.0f}  |  Backlogs: "
+                       f"{stu[f'Sem{sem}_Backlogs']:.0f}")
+        year = stu[["Sem3_Earned", "Sem4_Earned"]].sum()
+        st.markdown(f"**Second Year Total Credits Earned:** {year:.0f}/44  ·  **Result:** {stu['Result']}  ·  "
+                    f"**Sem 4 risk:** {stu['Risk_Status']} ({stu['Risk_Probability']:.2f})")
+        own = issues[issues["PRN"] == stu["PRN"]]
+        if not own.empty:
+            st.warning(f"{len(own)} validation flag(s) for this student")
+            st.dataframe(own, hide_index=True)
+    with tab_pdf:
+        page = int(stu["Page"])
+        st.caption(f"Page {page} of the uploaded PDF (the page where this student's PRN appears).")
+        st.image(page_png(res["pdf"], page))
+else:
+    st.caption("No student selected.")
+
+st.divider()
 if metrics:
     st.caption(f"Risk model check on {metrics['n_labelled']} students with Semester 4 results "
                f"({metrics['n_at_risk']} with a backlog), cross-validated: precision {metrics['precision']:.2f}, "

@@ -296,12 +296,21 @@ def student_frame(students):
     return pd.DataFrame(recs)
 
 
+def grid_labels(layout):
+    """Mark-column labels as printed in the ledger, e.g. 'ISE 30', 'ESE 70', 'PR 50' (column name + maximum)."""
+    labels = [f"{n} {mx}" if mx else f"{n}_{i + 1}" for i, (n, mx) in enumerate(zip(layout["names"], layout["max"]))]
+    return labels if len(set(labels)) == len(labels) else [f"{n}_{i + 1}" for i, n in enumerate(layout["names"])]
+
+
 def subject_frame(students):
+    """One row per course per student. Mark columns stay in ledger order; unused ones are empty."""
     recs = []
     for st in students:
-        names = st["layout"]["names"]
+        if st["layout"] is None:
+            continue
+        labels = grid_labels(st["layout"])
         for r in st["rows"]:
-            marks = {f"{names[i]}_{i + 1}": v for i, v in r["marks"].items()}    # e.g. ISE_1, ESE_2, ISE_7
+            marks = {lab: r["marks"].get(i) for i, lab in enumerate(labels)}
             recs.append({"PRN": st["prn"], "Sem": r["Sem"], "Code": r["Code"], "Dept_Code": r["Dept_Code"],
                          **marks, "TOT": r["TOT"], "CRD": r["CRD"], "ERN": r["ERN"], "GRD": r["GRD"],
                          "GP": r["GP"], "CP": r["CP"]})
@@ -376,11 +385,11 @@ def run_pipeline(pdf_path, out_dir="output", progress=None):
     scored, metrics = train_and_predict(pd.concat(frames.values(), ignore_index=True), str(Path(out_dir) / "risk_model.joblib"))
     scored = scored.sort_values(["Dept_Code", "Order"]).reset_index(drop=True)      # keep ledger order
     save_departments({c: g.reset_index(drop=True) for c, g in scored.groupby("Dept_Code")}, out_dir, subjects, issues)
-    return scored, issues, metrics
+    return scored, issues, metrics, subjects
 
 
 if __name__ == "__main__":
-    result, flags, m = run_pipeline(sys.argv[1] if len(sys.argv) > 1 else "sample_sppu_ledger.pdf")
+    result, flags, m, _ = run_pipeline(sys.argv[1] if len(sys.argv) > 1 else "sample_sppu_ledger.pdf")
     print(result.groupby("Department")["Risk_Status"].value_counts().unstack(fill_value=0))
     print(f"{len(result)} students, {len(flags)} validation flags")
     if len(flags):
