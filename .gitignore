@@ -1,0 +1,9 @@
+# Python environment (huge, only works on this PC)
+venv/
+
+# Python cache (auto-created)
+__pycache__/
+
+# Pipeline results: CSVs, SQLite db, trained model (recreated on every run)
+output/
+
