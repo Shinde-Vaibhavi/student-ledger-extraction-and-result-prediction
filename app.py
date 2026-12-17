@@ -4,17 +4,21 @@ Problem statement: SPPU Second Year Engineering (Semesters 3 and 4) results arri
 all departments. Faculty must locate their own department's students by hand, which is slow and error prone, and
 nobody is warned early about students likely to carry a backlog in Semester 4.
 This dashboard extracts and validates the ledger, segregates it by department and flags Semester 4 backlog risk.
-Click a student in the table to open their individual ledger (subject-wise marks + the original PDF page).
+Click a student in the table to open their individual ledger (subject-wise marks + the original PDF page),
+download it as a 1-page PDF and send it on WhatsApp.
 
 Run: streamlit run app.py
 """
 import hashlib
 import io
+import re
 import tempfile
 from pathlib import Path
+from urllib.parse import quote
 
 import pandas as pd
 import pdfplumber
+import pypdfium2 as pdfium
 import streamlit as st
 
 from pipeline import DEPT_LABEL, run_pipeline
@@ -108,6 +112,36 @@ st.download_button(f"Download {choice} records (CSV)",
 
 # ---------------------------------------------------------------- individual student ledger
 @st.cache_data(show_spinner=False)
+def page_pdf(pdf_bytes, page_no):
+    """Copy one page of the uploaded ledger PDF into a new 1-page PDF (the student's ledger copy)."""
+    src, new = pdfium.PdfDocument(pdf_bytes), pdfium.PdfDocument.new()
+    new.import_pages(src, [page_no - 1])
+    buf = io.BytesIO()
+    new.save(buf)
+    return buf.getvalue()
+
+
+def whatsapp_number(text):
+    """Keep digits only; a 10-digit Indian mobile gets the 91 country code. None if it doesn't look valid."""
+    digits = re.sub(r"\D", "", text or "").lstrip("0")
+    if len(digits) == 10:
+        digits = "91" + digits
+    return digits if 11 <= len(digits) <= 15 else None
+
+
+def share_message(stu):
+    lines = [f"Result ledger: {stu['Name']}", f"PRN: {stu['PRN']} | Seat No.: {stu['Seat_No']} | {stu['Department']}"]
+    for sem in (3, 4):
+        if pd.notna(stu[f"Sem{sem}_Earned"]):
+            lines.append(f"Semester {sem}: SGPA {sgpa_text(stu[f'Sem{sem}_SGPA'])}, credits "
+                         f"{stu[f'Sem{sem}_Earned']:.0f}/{stu[f'Sem{sem}_Attempted']:.0f}, "
+                         f"backlogs {stu[f'Sem{sem}_Backlogs']:.0f}")
+    lines.append(f"Result: {stu['Result']}")
+    lines.append("The ledger copy (PDF) is attached.")
+    return "\n".join(lines)
+
+
+@st.cache_data(show_spinner=False)
 def page_png(pdf_bytes, page_no, resolution=110):
     """Render one page of the uploaded ledger PDF as a PNG image."""
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
@@ -147,6 +181,24 @@ if picked:
     m3.markdown(f"**Mother's Name**  \n{stu['Mother_Name'] or '-'}")
     m4.markdown(f"**Department**  \n{stu['Department']} (from course codes)")
 
+    # ---- download the ledger copy + share on WhatsApp
+    page = int(stu["Page"])
+    safe_name = re.sub(r"[^A-Za-z0-9]+", "_", str(stu["Name"])).strip("_")
+    with st.expander("Download / send ledger copy on WhatsApp", expanded=True):
+        st.download_button("1. Download ledger copy (PDF)", page_pdf(res["pdf"], page),
+                           file_name=f"{stu['Seat_No']}_{safe_name}_ledger.pdf", mime="application/pdf",
+                           key=f"dl_{stu['PRN']}")
+        number = st.text_input("2. WhatsApp number (student or parent)", placeholder="e.g. 9876543210 or +91 98765 43210",
+                               key=f"num_{stu['PRN']}")
+        message = st.text_area("Message", share_message(stu), height=150, key=f"msg_{stu['PRN']}")
+        phone = whatsapp_number(number)
+        if number and not phone:
+            st.error("That doesn't look like a valid number. Use 10 digits, or the country code + number.")
+        st.link_button("3. Open WhatsApp", f"https://wa.me/{phone}?text={quote(message)}" if phone else "https://wa.me/",
+                       disabled=not phone, type="primary")
+        st.caption("WhatsApp opens with this message to that number. Attach the downloaded PDF (📎 → Document) "
+                   "and press send. Check the number first: results are personal data.")
+
     tab_marks, tab_pdf = st.tabs(["Subject-wise marks", "Original ledger page"])
     with tab_marks:
         for sem in (3, 4):
@@ -169,7 +221,6 @@ if picked:
             st.warning(f"{len(own)} validation flag(s) for this student")
             st.dataframe(own, hide_index=True)
     with tab_pdf:
-        page = int(stu["Page"])
         st.caption(f"Page {page} of the uploaded PDF (the page where this student's PRN appears).")
         st.image(page_png(res["pdf"], page))
 else:
